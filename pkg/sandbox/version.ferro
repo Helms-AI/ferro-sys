@@ -1,12 +1,12 @@
 // Ferro Sys — Canonical Version & Contract IDs (`sys.sandbox`).
 namespace sys.sandbox;
 
-pub fn ferro_sys_version() -> str { "0.1.0" }
+pub fn ferro_sys_version() -> str { "0.2.0" }
 pub fn ferro_sys_name() -> str { "ferro-sys" }
 pub fn sys_sandbox_contract_id() -> str { "@ferro/sys-sandbox@1" }
 
 test "version_and_contract_ids" {
-    assert ferro_sys_version() == "0.1.0"
+    assert ferro_sys_version() == "0.2.0"
     assert ferro_sys_name() == "ferro-sys"
     assert sys_sandbox_contract_id() == "@ferro/sys-sandbox@1"
 }

@@ -1,0 +1,68 @@
+// Ferro Sys Sandbox macOS (clean-room) — pure fail-closed Seatbelt SBPL policy & plan compiler.
+// Note: emits a validated SBPL profile & plan only; runtime sandbox_init() binds separately.
+namespace sys.sandbox;
+
+pub struct SbxMacOsPlan {
+    pub sbpl: str,
+    pub rlimits: SbxRlimits,
+    pub null_stdin: bool,
+    pub no_replace_rename: bool,
+    pub env_keys: Vec<str>,
+    pub env_vals: Vec<str>,
+    pub mounts: Vec<SbxMount>,
+}
+
+priv fn sbx_is_safe_sbpl_path(path: str) -> Result<bool, str> {
+    let _ok: bool = match sbx_validate_canonical_abs_path(path) { .Ok(v) => v, .Err(e) => return Result<bool, str>.Err(e) }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let c: u8 = path.byte(i)
+        // Reject whitespace, non-ASCII, quotes, parens, comments, and SBPL glob/reader chars
+        if c <= 0x20u8 || c >= 0x7fu8
+            || c == 34u8 || c == 92u8 || c == 40u8 || c == 41u8 || c == 59u8
+            || c == 35u8 || c == 42u8 || c == 63u8 || c == 36u8 {
+            return Result<bool, str>.Err("sandbox: SBPL injection or unsafe character rejected")
+        }
+        i = i + 1u64
+    }
+    Result<bool, str>.Ok(true)
+}
+
+pub fn sbx_compile_macos_sbpl(policy: SbxPolicy) -> Result<str, str> {
+    let _ok: bool = match sbx_validate_policy(policy) { .Ok(v) => v, .Err(e) => return Result<str, str>.Err(e) }
+    let out: str = "(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read* (literal \"/dev/null\"))\n(allow file-write* (literal \"/dev/null\"))\n"
+    let i: u64 = 0u64
+    while i < policy.mounts.len() {
+        let m: SbxMount = policy.mounts[i]
+        // Seatbelt does not virtualize mount namespaces; fail closed if host_path != guest_path.
+        if m.host_path != m.guest_path {
+            return Result<str, str>.Err("sandbox: macOS Seatbelt requires host_path == guest_path")
+        }
+        let _sp: bool = match sbx_is_safe_sbpl_path(m.host_path) { .Ok(v) => v, .Err(e) => return Result<str, str>.Err(e) }
+        out.push("(allow file-read* (subpath \"${m.host_path}\"))\n")
+        if !m.read_only {
+            out.push("(allow file-write* (subpath \"${m.host_path}\"))\n")
+        }
+        i = i + 1u64
+    }
+    out.push("(deny network*)\n")
+    out.push("(deny ipc-posix-shm*)\n")
+    out.push("(deny mach-lookup)\n")
+    Result<str, str>.Ok(out)
+}
+
+pub fn sbx_compile_macos_plan(policy: SbxPolicy) -> Result<SbxMacOsPlan, str> {
+    let sbpl: str = match sbx_compile_macos_sbpl(policy) {
+        .Ok(s) => s,
+        .Err(e) => return Result<SbxMacOsPlan, str>.Err(e),
+    }
+    Result<SbxMacOsPlan, str>.Ok(SbxMacOsPlan {
+        sbpl: sbpl,
+        rlimits: policy.rlimits,
+        null_stdin: policy.null_stdin,
+        no_replace_rename: policy.no_replace_rename,
+        env_keys: policy.env_keys,
+        env_vals: policy.env_vals,
+        mounts: policy.mounts,
+    })
+}

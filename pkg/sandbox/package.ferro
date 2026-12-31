@@ -1,9 +1,9 @@
-/// `sys.sandbox`: pure-Ferro native build isolation
-/// (`@ferro/sys-sandbox@1`).
+/// `sys.sandbox`: pure-Ferro fail-closed build isolation policy & plan compiler
+/// (`@ferro/sys-sandbox@1`). Runtime kernel enforcement binds separately.
 Package {
     name: "sys.sandbox"
     src: "."
-    version: "0.1.0"
-    caps: [.Clock, .Env, .Fs, .Stdio]
+    version: "0.2.0"
+    caps: []
     deps: []
 }

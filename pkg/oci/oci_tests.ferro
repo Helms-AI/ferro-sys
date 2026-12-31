@@ -1,0 +1,109 @@
+// Unit tests for zero-cap sys.oci.
+namespace sys.oci;
+
+priv fn oci_test_parse_octal6(tar: Bytes, off: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let c: u8 = tar.byte(off + i)
+        v = v * 8u64 + (c - 48u8).to_u64()
+        i = i + 1u64
+    }
+    v
+}
+
+test "oci_reference_tar_bundle_index_and_dockerfile" {
+    assert match oci_full_name("demo:v1") { .Ok(s) => s == "docker.io/library/demo:v1", .Err(_) => false }
+    assert match oci_full_name("alpine") { .Ok(s) => s == "docker.io/library/alpine:latest", .Err(_) => false }
+    assert match oci_full_name("ghcr.io/helms-ai/app:1.0") { .Ok(s) => s == "ghcr.io/helms-ai/app:1.0", .Err(_) => false }
+    assert match oci_full_name("localhost:5000/app:v1") { .Ok(s) => s == "localhost:5000/app:v1", .Err(_) => false }
+    assert match oci_full_name("BadName:v1") { .Err(_) => true, .Ok(_) => false }
+    assert match oci_full_name("../evil:v1") { .Err(_) => true, .Ok(_) => false }
+    assert match oci_full_name("./app:v1") { .Err(_) => true, .Ok(_) => false }
+    assert match oci_full_name("-bad.host/app:v1") { .Err(_) => true, .Ok(_) => false }
+    assert match oci_full_name("a//b:v1") { .Err(_) => true, .Ok(_) => false }
+    // Tar-slip defense
+    assert match oci_normalize_tar_path("../etc/passwd") { .Err(_) => true, .Ok(_) => false }
+    assert match oci_normalize_tar_path("a\\b") { .Err(_) => true, .Ok(_) => false }
+    assert match oci_normalize_tar_path("/app") { .Ok(p) => p == "app", .Err(_) => false }
+    // Deterministic order-independent OCI bundle build
+    let fs1: Vec<OciFile> = Vec.new()
+    fs1.push(OciFile { path: "/zfile", mode: 420u32, data: std.bytes.from_str("z") })
+    fs1.push(OciFile { path: "/app", mode: 493u32, data: std.bytes.from_str("#!/bin/sh\necho hi\n") })
+    let fs2: Vec<OciFile> = Vec.new()
+    fs2.push(OciFile { path: "/app", mode: 493u32, data: std.bytes.from_str("#!/bin/sh\necho hi\n") })
+    fs2.push(OciFile { path: "/zfile", mode: 420u32, data: std.bytes.from_str("z") })
+    let ep: Vec<str> = Vec.new()
+    ep.push("/app")
+    let opts: OciOptions = OciOptions { tag: "demo:v1", entry: ep, os: "linux", arch: "amd64" }
+    let b1: OciBundle = match oci_build(opts, fs1) {
+        .Ok(b) => b,
+        .Err(_) => OciBundle { tag: "", layer_tar: Bytes.new(), diff_id: "", config_json: "", cid: "", manifest_json: "", mid: "" },
+    }
+    let b2: OciBundle = match oci_build(opts, fs2) {
+        .Ok(b) => b,
+        .Err(_) => OciBundle { tag: "", layer_tar: Bytes.new(), diff_id: "", config_json: "", cid: "", manifest_json: "", mid: "" },
+    }
+    assert b1.tag == "docker.io/library/demo:v1" && b1.diff_id.len() == 64u64 && b1.diff_id == b2.diff_id && b1.cid == b2.cid && b1.mid == b2.mid
+    assert b1.layer_tar.len() == 3072u64 // 2 * (512 hdr + 512 padded data) + 1024 EOF
+    assert b1.manifest_json.contains("application/vnd.oci.image.manifest.v1+json")
+    // Verify full "ustar\0" + "00" and exact 512-byte unsigned byte sum checksum
+    assert b1.layer_tar.byte(257u64) == 117u8 && b1.layer_tar.byte(258u64) == 115u8
+        && b1.layer_tar.byte(259u64) == 116u8 && b1.layer_tar.byte(260u64) == 97u8
+        && b1.layer_tar.byte(261u64) == 114u8 && b1.layer_tar.byte(262u64) == 0u8
+        && b1.layer_tar.byte(263u64) == 48u8 && b1.layer_tar.byte(264u64) == 48u8
+        && b1.layer_tar.byte(154u64) == 0u8 && b1.layer_tar.byte(155u64) == 32u8
+    let sum: u64 = 0u64
+    let si: u64 = 0u64
+    while si < 512u64 {
+        let b: u64 = if si >= 148u64 && si < 156u64 { 32u64 } else { b1.layer_tar.byte(si).to_u64() }
+        sum = sum + b
+        si = si + 1u64
+    }
+    assert sum == oci_test_parse_octal6(b1.layer_tar, 148u64)
+    // oci_describe preserves layer_tar bytes
+    let desc: OciBundle = match oci_describe(opts, b1.layer_tar.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => OciBundle { tag: "", layer_tar: Bytes.new(), diff_id: "", config_json: "", cid: "", manifest_json: "", mid: "" },
+    }
+    assert desc.layer_tar.len() == b1.layer_tar.len() && desc.diff_id == b1.diff_id
+    // Reject case-insensitive collision, file-vs-dir prefix collision, and setuid mode bits
+    let cc: Vec<OciFile> = Vec.new()
+    cc.push(OciFile { path: "App", mode: 420u32, data: Bytes.new() })
+    cc.push(OciFile { path: "app", mode: 420u32, data: Bytes.new() })
+    assert match oci_tar_build(cc) { .Err(_) => true, .Ok(_) => false }
+    let pc: Vec<OciFile> = Vec.new()
+    pc.push(OciFile { path: "a", mode: 420u32, data: Bytes.new() })
+    pc.push(OciFile { path: "a/b", mode: 420u32, data: Bytes.new() })
+    assert match oci_tar_build(pc) { .Err(_) => true, .Ok(_) => false }
+    let suid: Vec<OciFile> = Vec.new()
+    suid.push(OciFile { path: "su", mode: 0x0800u32 | 0x1edu32, data: Bytes.new() })
+    assert match oci_tar_build(suid) { .Err(_) => true, .Ok(_) => false }
+    // Multi-platform index & duplicate platform rejection
+    let pms: Vec<OciPlatformManifest> = Vec.new()
+    pms.push(OciPlatformManifest { os: "linux", arch: "amd64", digest_hex: b1.mid, size_bytes: b1.manifest_json.len() })
+    let idx: str = match oci_index(pms) { .Ok(s) => s, .Err(_) => "" }
+    assert idx.contains("application/vnd.oci.image.index.v1+json") && idx.contains(b1.mid)
+    let dup_pms: Vec<OciPlatformManifest> = Vec.new()
+    dup_pms.push(OciPlatformManifest { os: "linux", arch: "amd64", digest_hex: b1.mid, size_bytes: 10u64 })
+    dup_pms.push(OciPlatformManifest { os: "linux", arch: "amd64", digest_hex: b1.cid, size_bytes: 10u64 })
+    assert match oci_index(dup_pms) { .Err(_) => true, .Ok(_) => false }
+    // Dockerfile subset + mandatory digest pin + adversarial rejections
+    let df_ok: str = "FROM alpine:3.22@sha256:${b1.mid} AS build\nWORKDIR /src\nCOPY . /src\nUSER 1000:1000\nEXPOSE 8080/tcp\nENTRYPOINT [\"/app\"]\n"
+    let ins: Vec<OciInstruction> = match oci_parse_dockerfile(df_ok, true) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert ins.len() == 6u64 && ins[0].op == "FROM"
+    assert match oci_parse_dockerfile("FROM alpine:3.22\n", true) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22@sha256:${b1.mid}\nCOPY --from=alpine:3.22 /a /b\n", true) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nCOPY /etc/shadow /x\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nCOPY [\"\\u002e\\u002e\", \"/x\"]\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nCOPY ../secret /x\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("RUN id\nFROM alpine:3.22\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nUSER root\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nUSER ROOT\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nUSER 1000:0\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nWORKDIR /a/../b\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nENV LD_PRELOAD=/evil.so\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nENV FOO=1 LD_PRELOAD=/evil.so\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nCOPY --chmod=4755 a b\n", false) { .Err(_) => true, .Ok(_) => false }
+    assert match oci_parse_dockerfile("FROM alpine:3.22\nONBUILD RUN x\n", false) { .Err(_) => true, .Ok(_) => false }
+}

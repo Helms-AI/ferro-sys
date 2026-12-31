@@ -1,0 +1,235 @@
+// Ferro Sys OCI — deterministic POSIX ustar tar builder with strict tar-slip, mode, overflow & collision defense.
+namespace sys.oci;
+
+pub fn oci_tar_max_files() -> u64 { 1024u64 }
+pub fn oci_tar_max_total_bytes() -> u64 { 67108864u64 }
+
+pub struct OciFile {
+    pub path: str,
+    pub mode: u32,
+    pub data: Bytes,
+}
+
+priv fn oci_tar_ascii_lower(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn oci_tar_cmp_str(a: str, b: str) -> i32 {
+    let min_l: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < min_l {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca != cb { return if ca < cb { -1i32 } else { 1i32 } }
+        i = i + 1u64
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn oci_tar_is_path_prefix(pref: str, path: str) -> bool {
+    if path.len() <= pref.len() { return false }
+    let i: u64 = 0u64
+    while i < pref.len() {
+        if path.byte(i) != pref.byte(i) { return false }
+        i = i + 1u64
+    }
+    path.byte(pref.len()) == 47u8
+}
+
+pub fn oci_normalize_tar_path(raw: str) -> Result<str, str> {
+    let n: u64 = raw.len()
+    if n == 0u64 { return Result<str, str>.Err("oci: empty tar entry path") }
+    let start: u64 = if raw.byte(0u64) == 47u8 { 1u64 } else { 0u64 }
+    if start >= n { return Result<str, str>.Err("oci: root-only tar path forbidden") }
+    let out: str = ""
+    let seg_start: u64 = start
+    let i: u64 = start
+    while i <= n {
+        if i == n || raw.byte(i) == 47u8 {
+            let slen: u64 = i - seg_start
+            if slen == 0u64 { return Result<str, str>.Err("oci: empty segment or trailing slash in tar path") }
+            if slen == 1u64 && raw.byte(seg_start) == 46u8 { return Result<str, str>.Err("oci: '.' segment in tar path") }
+            if slen == 2u64 && raw.byte(seg_start) == 46u8 && raw.byte(seg_start + 1u64) == 46u8 {
+                return Result<str, str>.Err("oci: '..' tar-slip traversal rejected")
+            }
+            if out.len() > 0u64 { out.push("/") }
+            let k: u64 = seg_start
+            while k < i {
+                out.push_byte(raw.byte(k))
+                k = k + 1u64
+            }
+            seg_start = i + 1u64
+        } else {
+            let c: u8 = raw.byte(i)
+            if c < 0x20u8 || c == 0x7fu8 || c == 92u8 || c == 58u8 {
+                return Result<str, str>.Err("oci: unsafe char in tar path")
+            }
+        }
+        i = i + 1u64
+    }
+    if out.len() > 100u64 { return Result<str, str>.Err("oci: tar path exceeds ustar 100-byte name field") }
+    Result<str, str>.Ok(out)
+}
+
+priv fn oci_write_octal(mut hdr: Vec<u8>, off: u64, width: u64, val: u64) -> Result<bool, str> {
+    if width < 2u64 { return Result<bool, str>.Err("oci: invalid octal width") }
+    let x: u64 = val
+    let idx: u64 = width - 1u64
+    hdr[off + idx] = 0u8
+    while idx > 0u64 {
+        idx = idx - 1u64
+        hdr[off + idx] = (48u64 + (x % 8u64)).to_u8()
+        x = x / 8u64
+    }
+    if x != 0u64 {
+        return Result<bool, str>.Err("oci: octal field overflow")
+    }
+    Result<bool, str>.Ok(true)
+}
+
+priv fn oci_tar_append_entry(mut out: Bytes, norm: str, mode: u32, data: [u8]) -> Result<bool, str> {
+    // Reject any mode bit outside rwxrwxrwx (0x1ff): blocks special types, setuid, setgid, sticky, and upper bits.
+    if (mode & 0xfffffe00u32) != 0u32 {
+        return Result<bool, str>.Err("oci: mode contains forbidden type or special bits")
+    }
+    let hdr: Vec<u8> = Vec.new()
+    let z: u64 = 0u64
+    while z < 512u64 {
+        hdr.push(0u8)
+        z = z + 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < norm.len() {
+        hdr[ni] = norm.byte(ni)
+        ni = ni + 1u64
+    }
+    let _o1: bool = match oci_write_octal(mut hdr, 100u64, 8u64, mode.to_u64()) { .Ok(b) => b, .Err(e) => return Result<bool, str>.Err(e) }
+    let _o2: bool = match oci_write_octal(mut hdr, 108u64, 8u64, 0u64) { .Ok(b) => b, .Err(e) => return Result<bool, str>.Err(e) }
+    let _o3: bool = match oci_write_octal(mut hdr, 116u64, 8u64, 0u64) { .Ok(b) => b, .Err(e) => return Result<bool, str>.Err(e) }
+    let _o4: bool = match oci_write_octal(mut hdr, 124u64, 12u64, data.len()) { .Ok(b) => b, .Err(e) => return Result<bool, str>.Err(e) }
+    let _o5: bool = match oci_write_octal(mut hdr, 136u64, 12u64, 0u64) { .Ok(b) => b, .Err(e) => return Result<bool, str>.Err(e) }
+    let ci: u64 = 148u64
+    while ci < 156u64 {
+        hdr[ci] = 32u8
+        ci = ci + 1u64
+    }
+    hdr[156] = 48u8
+    hdr[257] = 117u8
+    hdr[258] = 115u8
+    hdr[259] = 116u8
+    hdr[260] = 97u8
+    hdr[261] = 114u8
+    hdr[262] = 0u8
+    hdr[263] = 48u8
+    hdr[264] = 48u8
+    let sum: u64 = 0u64
+    let si: u64 = 0u64
+    while si < 512u64 {
+        sum = sum + hdr[si].to_u64()
+        si = si + 1u64
+    }
+    let sx: u64 = sum
+    let k: u64 = 6u64
+    while k > 0u64 {
+        k = k - 1u64
+        hdr[148u64 + k] = (48u64 + (sx % 8u64)).to_u8()
+        sx = sx / 8u64
+    }
+    hdr[154] = 0u8
+    hdr[155] = 32u8
+    let hi: u64 = 0u64
+    while hi < 512u64 {
+        out.push_byte(hdr[hi])
+        hi = hi + 1u64
+    }
+    let di: u64 = 0u64
+    while di < data.len() {
+        out.push_byte(data[di])
+        di = di + 1u64
+    }
+    let rem: u64 = (512u64 - (data.len() % 512u64)) % 512u64
+    let pi: u64 = 0u64
+    while pi < rem {
+        out.push_byte(0u8)
+        pi = pi + 1u64
+    }
+    Result<bool, str>.Ok(true)
+}
+
+pub fn oci_tar_build(files: Vec<OciFile>) -> Result<Bytes, str> {
+    if files.len() > oci_tar_max_files() {
+        return Result<Bytes, str>.Err("oci: tar file count exceeds limit")
+    }
+    let norms: Vec<str> = Vec.new()
+    let lowers: Vec<str> = Vec.new()
+    let order: Vec<u64> = Vec.new()
+    let total_bytes: u64 = 0u64
+    let max_total: u64 = oci_tar_max_total_bytes()
+    let i: u64 = 0u64
+    while i < files.len() {
+        let f: OciFile = files[i]
+        if f.data.len() > max_total - total_bytes {
+            return Result<Bytes, str>.Err("oci: tar payload exceeds total size cap")
+        }
+        total_bytes = total_bytes + f.data.len()
+        let norm: str = match oci_normalize_tar_path(f.path) {
+            .Ok(p) => p,
+            .Err(e) => return Result<Bytes, str>.Err(e),
+        }
+        let low: str = oci_tar_ascii_lower(norm)
+        let di: u64 = 0u64
+        while di < norms.len() {
+            if norms[di] == norm {
+                return Result<Bytes, str>.Err("oci: duplicate tar entry path")
+            }
+            if lowers[di] == low {
+                return Result<Bytes, str>.Err("oci: case-insensitive tar path collision")
+            }
+            if oci_tar_is_path_prefix(lowers[di], low) || oci_tar_is_path_prefix(low, lowers[di]) {
+                return Result<Bytes, str>.Err("oci: file-vs-directory prefix collision in tar")
+            }
+            di = di + 1u64
+        }
+        norms.push(norm)
+        lowers.push(low)
+        order.push(i)
+        i = i + 1u64
+    }
+    // Canonical deterministic sort by normalized path
+    let a: u64 = 1u64
+    while a < order.len() {
+        let cur_idx: u64 = order[a]
+        let cur_norm: str = norms[cur_idx]
+        let j: u64 = a
+        while j > 0u64 && oci_tar_cmp_str(norms[order[j - 1u64]], cur_norm) > 0i32 {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = cur_idx
+        a = a + 1u64
+    }
+    let out: Bytes = Bytes.new()
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let idx: u64 = order[oi]
+        let f: OciFile = files[idx]
+        let _ok: bool = match oci_tar_append_entry(mut out, norms[idx], f.mode, f.data.view_of()) {
+            .Ok(b) => b,
+            .Err(e) => return Result<Bytes, str>.Err(e),
+        }
+        oi = oi + 1u64
+    }
+    let zi: u64 = 0u64
+    while zi < 1024u64 {
+        out.push_byte(0u8)
+        zi = zi + 1u64
+    }
+    Result<Bytes, str>.Ok(out)
+}

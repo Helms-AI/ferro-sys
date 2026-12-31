@@ -1,0 +1,9 @@
+/// `sys.oci`: pure-Ferro daemonless OCI image builder
+/// (`@ferro/sys-oci@1`).
+Package {
+    name: "sys.oci"
+    src: "."
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: []
+}

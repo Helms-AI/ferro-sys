@@ -1,0 +1,9 @@
+/// `sys.sandbox`: pure-Ferro native build isolation
+/// (`@ferro/sys-sandbox@1`).
+Package {
+    name: "sys.sandbox"
+    src: "."
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: []
+}

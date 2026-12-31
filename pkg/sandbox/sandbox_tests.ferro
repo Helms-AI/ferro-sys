@@ -1,0 +1,98 @@
+// Clean-room fail-closed tests for pure sys.sandbox policy & plan compiler.
+namespace sys.sandbox;
+
+test "sandbox_fail_closed_env_mount_linux_and_seatbelt" {
+    let lim: SbxRlimits = SbxRlimits {
+        cpu_secs: 60u64, mem_bytes: 268435456u64, max_procs: 64u64, max_fsize_bytes: 67108864u64,
+        core_bytes: 0u64, max_nofile: 256u64, wall_secs: 120u64,
+    }
+    let ek: Vec<str> = Vec.new()
+    ek.push("PATH")
+    let ev: Vec<str> = Vec.new()
+    ev.push("/usr/bin:/bin")
+    let ms: Vec<SbxMount> = Vec.new()
+    ms.push(SbxMount { host_path: "/tmp/ferro-sandbox/work", guest_path: "/work", read_only: false })
+    let good: SbxPolicy = SbxPolicy { allow_network: false, null_stdin: true, no_replace_rename: true, env_keys: ek, env_vals: ev, mounts: ms, rlimits: lim }
+    // Backend selection fails closed when isolation unavailable or unsupported
+    assert match sbx_select_backend(.Linux, false) { .Err(_) => true, .Ok(_) => false }
+    assert match sbx_select_backend(.MacOs, false) { .Err(_) => true, .Ok(_) => false }
+    assert match sbx_select_backend(.Other, true) { .Err(_) => true, .Ok(_) => false }
+    assert match sbx_select_backend(.Linux, true) { .Ok(b) => sbx_backend_name(b) == "linux_namespaces_seccomp", .Err(_) => false }
+    assert match sbx_select_backend(.MacOs, true) { .Ok(b) => sbx_backend_name(b) == "macos_seatbelt_sbpl", .Err(_) => false }
+    // Linux plan preserves validated policy fields, hardening flags, and seccomp allowlist
+    let lp: SbxLinuxPlan = match sbx_compile_linux_plan(good) {
+        .Ok(p) => p,
+        .Err(_) => SbxLinuxPlan {
+            clone_flags: 0u64, optional_clone_flags: 0u64, no_new_privs: false, pivot_root_ro: false,
+            mount_private_rec: false, drop_all_caps: false, close_extra_fds: false, userns_setgroups_deny: false,
+            null_stdin: false, rename_noreplace: false, seccomp_arch: "", seccomp_default_action: "",
+            allowed_syscalls: Vec.new(), rlimits: lim, mounts: Vec.new(), env_keys: Vec.new(), env_vals: Vec.new(),
+        },
+    }
+    assert lp.clone_flags == sbx_linux_mandatory_clone_flags()
+        && lp.optional_clone_flags == sbx_linux_optional_clone_flags()
+        && lp.no_new_privs && lp.pivot_root_ro && lp.mount_private_rec
+        && lp.drop_all_caps && lp.close_extra_fds && lp.userns_setgroups_deny
+        && lp.seccomp_default_action == "SECCOMP_RET_KILL_PROCESS"
+        && lp.allowed_syscalls.len() >= 40u64
+        && lp.mounts.len() == 1u64 && lp.env_keys.len() == 1u64 && lp.rlimits.core_bytes == 0u64
+    // macOS Seatbelt rejects mismatched host_path != guest_path and accepts matching allowlisted path
+    assert match sbx_compile_macos_sbpl(good) { .Err(_) => true, .Ok(_) => false }
+    let mac_ms: Vec<SbxMount> = Vec.new()
+    mac_ms.push(SbxMount { host_path: "/tmp/ferro-sandbox/work", guest_path: "/tmp/ferro-sandbox/work", read_only: false })
+    let mac_good: SbxPolicy = SbxPolicy { allow_network: false, null_stdin: true, no_replace_rename: true, env_keys: ek, env_vals: ev, mounts: mac_ms, rlimits: lim }
+    let mp: SbxMacOsPlan = match sbx_compile_macos_plan(mac_good) {
+        .Ok(p) => p,
+        .Err(_) => SbxMacOsPlan { sbpl: "", rlimits: lim, null_stdin: false, no_replace_rename: false, env_keys: Vec.new(), env_vals: Vec.new(), mounts: Vec.new() },
+    }
+    assert mp.sbpl.contains("(deny default)") && mp.sbpl.contains("(deny network*)") && mp.sbpl.contains("(deny ipc-posix-shm*)") && mp.sbpl.contains("(deny mach-lookup)") && mp.sbpl.contains("/tmp/ferro-sandbox/work") && mp.mounts.len() == 1u64
+    // Reject non-allowlisted/lowercase/digit env keys & unsafe PATH
+    let bad_ek1: Vec<str> = Vec.new()
+    bad_ek1.push("LD_PRELOAD")
+    let bad_ev1: Vec<str> = Vec.new()
+    bad_ev1.push("/evil.so")
+    assert match sbx_validate_env(bad_ek1, bad_ev1) { .Err(_) => true, .Ok(_) => false }
+    let bad_ek2: Vec<str> = Vec.new()
+    bad_ek2.push("ld_preload")
+    assert match sbx_validate_env(bad_ek2, bad_ev1) { .Err(_) => true, .Ok(_) => false }
+    let bad_ek3: Vec<str> = Vec.new()
+    bad_ek3.push("9BAD")
+    assert match sbx_validate_env(bad_ek3, bad_ev1) { .Err(_) => true, .Ok(_) => false }
+    let bad_pk: Vec<str> = Vec.new()
+    bad_pk.push("PATH")
+    let bad_pv: Vec<str> = Vec.new()
+    bad_pv.push("/usr/bin:.:/tmp")
+    assert match sbx_validate_env(bad_pk, bad_pv) { .Err(_) => true, .Ok(_) => false }
+    assert sbx_is_dangerous_env_key("ld_preload") && sbx_is_dangerous_env_key("GIT_SSH_COMMAND") && !sbx_is_dangerous_env_key("PATH")
+    // Reject non-allowlisted host mounts (/etc, /var/run, /), traversal, and overlapping guest paths
+    assert match sbx_validate_mount(SbxMount { host_path: "/etc", guest_path: "/x", read_only: true }) { .Err(_) => true, .Ok(_) => false }
+    assert match sbx_validate_mount(SbxMount { host_path: "/var/run", guest_path: "/x", read_only: true }) { .Err(_) => true, .Ok(_) => false }
+    assert match sbx_validate_mount(SbxMount { host_path: "/", guest_path: "/x", read_only: true }) { .Err(_) => true, .Ok(_) => false }
+    assert match sbx_validate_mount(SbxMount { host_path: "/tmp/ferro-sandbox/../etc", guest_path: "/x", read_only: true }) { .Err(_) => true, .Ok(_) => false }
+    let ov_ms: Vec<SbxMount> = Vec.new()
+    ov_ms.push(SbxMount { host_path: "/work/a", guest_path: "/mnt", read_only: true })
+    ov_ms.push(SbxMount { host_path: "/work/b", guest_path: "/mnt/sub", read_only: false })
+    let ov_p: SbxPolicy = SbxPolicy { allow_network: false, null_stdin: true, no_replace_rename: true, env_keys: Vec.new(), env_vals: Vec.new(), mounts: ov_ms, rlimits: lim }
+    assert match sbx_validate_policy(ov_p) { .Err(_) => true, .Ok(_) => false }
+    // Reject core dumps enabled, network=true, and SBPL #/*/space injection
+    let core_lim: SbxRlimits = SbxRlimits {
+        cpu_secs: 60u64, mem_bytes: 268435456u64, max_procs: 64u64, max_fsize_bytes: 67108864u64,
+        core_bytes: 1u64, max_nofile: 256u64, wall_secs: 120u64,
+    }
+    let core_p: SbxPolicy = SbxPolicy { allow_network: false, null_stdin: true, no_replace_rename: true, env_keys: Vec.new(), env_vals: Vec.new(), mounts: Vec.new(), rlimits: core_lim }
+    assert match sbx_validate_policy(core_p) { .Err(_) => true, .Ok(_) => false }
+    let inj_m: Vec<SbxMount> = Vec.new()
+    inj_m.push(SbxMount { host_path: "/tmp/ferro-sandbox/a*b", guest_path: "/tmp/ferro-sandbox/a*b", read_only: true })
+    let inj_p: SbxPolicy = SbxPolicy { allow_network: false, null_stdin: true, no_replace_rename: true, env_keys: Vec.new(), env_vals: Vec.new(), mounts: inj_m, rlimits: lim }
+    assert match sbx_compile_macos_sbpl(inj_p) { .Err(_) => true, .Ok(_) => false }
+    let inj_m2: Vec<SbxMount> = Vec.new()
+    inj_m2.push(SbxMount { host_path: "/tmp/ferro-sandbox/a#b", guest_path: "/tmp/ferro-sandbox/a#b", read_only: true })
+    let inj_p2: SbxPolicy = SbxPolicy { allow_network: false, null_stdin: true, no_replace_rename: true, env_keys: Vec.new(), env_vals: Vec.new(), mounts: inj_m2, rlimits: lim }
+    assert match sbx_compile_macos_sbpl(inj_p2) { .Err(_) => true, .Ok(_) => false }
+    let inj_m3: Vec<SbxMount> = Vec.new()
+    inj_m3.push(SbxMount { host_path: "/tmp/ferro-sandbox/a b", guest_path: "/tmp/ferro-sandbox/a b", read_only: true })
+    let inj_p3: SbxPolicy = SbxPolicy { allow_network: false, null_stdin: true, no_replace_rename: true, env_keys: Vec.new(), env_vals: Vec.new(), mounts: inj_m3, rlimits: lim }
+    assert match sbx_compile_macos_sbpl(inj_p3) { .Err(_) => true, .Ok(_) => false }
+    let net_p: SbxPolicy = SbxPolicy { allow_network: true, null_stdin: true, no_replace_rename: true, env_keys: Vec.new(), env_vals: Vec.new(), mounts: Vec.new(), rlimits: lim }
+    assert match sbx_validate_policy(net_p) { .Err(_) => true, .Ok(_) => false }
+}

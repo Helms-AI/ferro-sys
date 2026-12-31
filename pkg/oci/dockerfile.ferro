@@ -1,0 +1,358 @@
+// Ferro Sys OCI — strict Dockerfile subset parser with DoS caps, COPY --from= digest pinning & directive validation.
+// Note: line continuations (\), heredocs, and JSON-array COPY forms are rejected fail-closed to prevent escape smuggling.
+namespace sys.oci;
+
+pub fn oci_df_max_bytes() -> u64 { 65536u64 }
+pub fn oci_df_max_lines() -> u64 { 512u64 }
+pub fn oci_df_max_instructions() -> u64 { 256u64 }
+pub fn oci_df_max_arg_bytes() -> u64 { 1024u64 }
+
+pub struct OciInstruction {
+    pub op: str,
+    pub arg: str,
+}
+
+priv fn oci_trim(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && (s.byte(a) == 32u8 || s.byte(a) == 9u8 || s.byte(a) == 13u8) { a = a + 1u64 }
+    while b > a && (s.byte(b - 1u64) == 32u8 || s.byte(b - 1u64) == 9u8 || s.byte(b - 1u64) == 13u8) { b = b - 1u64 }
+    oci_slice(s, a, b)
+}
+
+priv fn oci_upper(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn oci_df_starts_with(s: str, pref: str) -> bool {
+    if s.len() < pref.len() { return false }
+    let i: u64 = 0u64
+    while i < pref.len() {
+        if s.byte(i) != pref.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn oci_df_split_ws(s: str) -> Vec<str> {
+    let toks: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 { i = i + 1u64 }
+        toks.push(oci_slice(s, start, i))
+    }
+    toks
+}
+
+priv fn oci_df_has_stage(stages: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < stages.len() {
+        if stages[i] == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn oci_df_valid_stage(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let c0: u8 = s.byte(0u64)
+    if !(c0 >= 97u8 && c0 <= 122u8) { return false }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn oci_df_is_dangerous_env(key: str) -> bool {
+    let u: str = oci_upper(key)
+    oci_df_starts_with(u, "LD_")
+        || oci_df_starts_with(u, "DYLD_")
+        || u == "IFS"
+        || u == "BASH_ENV"
+        || u == "ENV"
+        || u == "NODE_OPTIONS"
+        || u == "PYTHONPATH"
+        || u == "PYTHONSTARTUP"
+        || u == "PYTHONHOME"
+        || u == "RUBYOPT"
+        || u == "RUBYLIB"
+        || u == "PERL5OPT"
+        || u == "PERL5LIB"
+        || u == "GCONV_PATH"
+        || u == "GLIBC_TUNABLES"
+        || u == "OPENSSL_CONF"
+        || u == "GIT_SSH_COMMAND"
+        || u == "JAVA_TOOL_OPTIONS"
+        || u == "RUSTC_WRAPPER"
+        || u == "PROMPT_COMMAND"
+        || u == "BASHOPTS"
+        || u == "SHELLOPTS"
+        || u == "PS4"
+}
+
+priv fn oci_df_is_root_id(id: str) -> bool {
+    if oci_upper(id) == "ROOT" { return true }
+    if id.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < id.len() {
+        if id.byte(i) != 48u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn oci_df_valid_octal_mode(s: str) -> bool {
+    if s.len() < 3u64 || s.len() > 4u64 { return false }
+    if s.len() == 4u64 && s.byte(0u64) != 48u8 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 55u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn oci_df_valid_chown(s: str) -> bool {
+    let colon: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == 58u8 {
+            if colon >= 0i64 { return false }
+            colon = i.to_i64()
+        } else if c < 48u8 || c > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    colon > 0i64 && colon.to_u64() < s.len() - 1u64
+}
+
+priv fn oci_df_valid_expose(arg: str) -> bool {
+    let slash: i64 = -1i64
+    let i: u64 = 0u64
+    while i < arg.len() {
+        if arg.byte(i) == 47u8 {
+            if slash >= 0i64 { return false }
+            slash = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    let port_s: str = if slash >= 0i64 { oci_slice(arg, 0u64, slash.to_u64()) } else { arg }
+    if slash >= 0i64 {
+        let proto: str = oci_slice(arg, slash.to_u64() + 1u64, arg.len())
+        if !(proto == "tcp" || proto == "udp") { return false }
+    }
+    if port_s.len() == 0u64 || port_s.len() > 5u64 { return false }
+    if port_s.len() > 1u64 && port_s.byte(0u64) == 48u8 { return false }
+    let v: u64 = 0u64
+    let k: u64 = 0u64
+    while k < port_s.len() {
+        let c: u8 = port_s.byte(k)
+        if c < 48u8 || c > 57u8 { return false }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        k = k + 1u64
+    }
+    v >= 1u64 && v <= 65535u64
+}
+
+priv fn oci_is_supported_op(op: str) -> bool {
+    op == "FROM" || op == "ARG" || op == "ENV" || op == "WORKDIR" || op == "COPY"
+        || op == "RUN" || op == "ENTRYPOINT" || op == "CMD" || op == "USER"
+        || op == "EXPOSE" || op == "LABEL"
+}
+
+priv fn oci_df_validate_copy(arg: str, stages: Vec<str>, require_digest_pin: bool) -> Result<bool, str> {
+    if arg.contains("\\") || arg.byte(0u64) == 91u8 {
+        return Result<bool, str>.Err("oci: backslash and JSON-array COPY forms rejected")
+    }
+    let toks: Vec<str> = oci_df_split_ws(arg)
+    let ti: u64 = 0u64
+    while ti < toks.len() && oci_df_starts_with(toks[ti], "-") {
+        let flag: str = toks[ti]
+        if oci_df_starts_with(flag, "--from=") {
+            let from_ref: str = oci_slice(flag, 7u64, flag.len())
+            if from_ref.len() == 0u64 { return Result<bool, str>.Err("oci: empty COPY --from=") }
+            if !oci_df_has_stage(stages, from_ref) {
+                let _v: str = match oci_full_name(from_ref) { .Ok(r) => r, .Err(e) => return Result<bool, str>.Err(e) }
+                if require_digest_pin && !from_ref.contains("@sha256:") {
+                    return Result<bool, str>.Err("oci: COPY --from= external image must be @sha256:-pinned")
+                }
+            }
+        } else if oci_df_starts_with(flag, "--chmod=") {
+            if !oci_df_valid_octal_mode(oci_slice(flag, 8u64, flag.len())) {
+                return Result<bool, str>.Err("oci: invalid COPY --chmod= value")
+            }
+        } else if oci_df_starts_with(flag, "--chown=") {
+            if !oci_df_valid_chown(oci_slice(flag, 8u64, flag.len())) {
+                return Result<bool, str>.Err("oci: invalid COPY --chown= value")
+            }
+        } else {
+            return Result<bool, str>.Err("oci: unknown or disallowed COPY flag")
+        }
+        ti = ti + 1u64
+    }
+    if toks.len() - ti < 2u64 {
+        return Result<bool, str>.Err("oci: COPY requires at least source and destination")
+    }
+    let si: u64 = ti
+    while si < toks.len() - 1u64 {
+        let src: str = toks[si]
+        if src.byte(0u64) == 47u8 || oci_df_starts_with(src, "http://") || oci_df_starts_with(src, "https://") || src.contains("..") {
+            return Result<bool, str>.Err("oci: forbidden absolute, remote, or traversal COPY source")
+        }
+        si = si + 1u64
+    }
+    let dst: str = toks[toks.len() - 1u64]
+    if dst.contains("..") {
+        return Result<bool, str>.Err("oci: traversal forbidden in COPY destination")
+    }
+    Result<bool, str>.Ok(true)
+}
+
+pub fn oci_parse_dockerfile(text: str, require_digest_pin: bool) -> Result<Vec<OciInstruction>, str> {
+    let n: u64 = text.len()
+    if n > oci_df_max_bytes() {
+        return Result<Vec<OciInstruction>, str>.Err("oci: Dockerfile exceeds 64 KiB cap")
+    }
+    let bi: u64 = 0u64
+    while bi < n {
+        let c: u8 = text.byte(bi)
+        if (c < 0x20u8 && c != 9u8 && c != 10u8 && c != 13u8) || c >= 0x7fu8 {
+            return Result<Vec<OciInstruction>, str>.Err("oci: control or non-ASCII byte in Dockerfile")
+        }
+        bi = bi + 1u64
+    }
+    let out: Vec<OciInstruction> = Vec.new()
+    let stages: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let lines: u64 = 0u64
+    let saw_from: bool = false
+    while i < n {
+        lines = lines + 1u64
+        if lines > oci_df_max_lines() {
+            return Result<Vec<OciInstruction>, str>.Err("oci: Dockerfile exceeds line cap")
+        }
+        let ls: u64 = i
+        while i < n && text.byte(i) != 10u8 { i = i + 1u64 }
+        let line: str = oci_trim(oci_slice(text, ls, i))
+        i = i + 1u64
+        if line.len() == 0u64 || line.byte(0u64) == 35u8 { continue }
+        let sp: u64 = 0u64
+        while sp < line.len() && line.byte(sp) != 32u8 && line.byte(sp) != 9u8 { sp = sp + 1u64 }
+        let op: str = oci_upper(oci_slice(line, 0u64, sp))
+        let arg: str = oci_trim(oci_slice(line, sp, line.len()))
+        if !oci_is_supported_op(op) { return Result<Vec<OciInstruction>, str>.Err("oci: unsupported Dockerfile directive") }
+        if arg.len() == 0u64 || arg.len() > oci_df_max_arg_bytes() {
+            return Result<Vec<OciInstruction>, str>.Err("oci: Dockerfile directive argument out of bounds")
+        }
+        if !saw_from && op != "FROM" && op != "ARG" {
+            return Result<Vec<OciInstruction>, str>.Err("oci: FROM must precede non-ARG instructions")
+        }
+        if op == "FROM" {
+            let toks: Vec<str> = oci_df_split_ws(arg)
+            if toks.len() != 1u64 && toks.len() != 3u64 {
+                return Result<Vec<OciInstruction>, str>.Err("oci: malformed FROM syntax")
+            }
+            let img_ref: str = toks[0]
+            if !oci_df_has_stage(stages, img_ref) {
+                let _v: str = match oci_full_name(img_ref) { .Ok(r) => r, .Err(e) => return Result<Vec<OciInstruction>, str>.Err(e) }
+                if require_digest_pin && !img_ref.contains("@sha256:") {
+                    return Result<Vec<OciInstruction>, str>.Err("oci: FROM image must be @sha256:-pinned")
+                }
+            }
+            if toks.len() == 3u64 {
+                if oci_upper(toks[1]) != "AS" || !oci_df_valid_stage(toks[2]) {
+                    return Result<Vec<OciInstruction>, str>.Err("oci: invalid FROM ... AS <stage>")
+                }
+                if oci_df_has_stage(stages, toks[2]) {
+                    return Result<Vec<OciInstruction>, str>.Err("oci: duplicate build stage name")
+                }
+                stages.push(toks[2])
+            }
+            saw_from = true
+        } else if op == "COPY" {
+            let _cok: bool = match oci_df_validate_copy(arg, stages, require_digest_pin) {
+                .Ok(b) => b,
+                .Err(e) => return Result<Vec<OciInstruction>, str>.Err(e),
+            }
+        } else if op == "WORKDIR" {
+            if arg.byte(0u64) != 47u8 || arg.contains("..") || arg.contains("\\") || arg.contains("//") {
+                return Result<Vec<OciInstruction>, str>.Err("oci: WORKDIR must be a canonical absolute path")
+            }
+        } else if op == "USER" {
+            let colon: i64 = -1i64
+            let ui: u64 = 0u64
+            while ui < arg.len() {
+                if arg.byte(ui) == 58u8 {
+                    colon = ui.to_i64()
+                    break
+                }
+                ui = ui + 1u64
+            }
+            let u_part: str = if colon >= 0i64 { oci_slice(arg, 0u64, colon.to_u64()) } else { arg }
+            let g_part: str = if colon >= 0i64 { oci_slice(arg, colon.to_u64() + 1u64, arg.len()) } else { "" }
+            if oci_df_is_root_id(u_part) || (colon >= 0i64 && oci_df_is_root_id(g_part)) {
+                return Result<Vec<OciInstruction>, str>.Err("oci: running as root user/group forbidden")
+            }
+        } else if op == "EXPOSE" {
+            if !oci_df_valid_expose(arg) {
+                return Result<Vec<OciInstruction>, str>.Err("oci: invalid EXPOSE port/protocol")
+            }
+        } else if op == "ENV" || op == "ARG" {
+            let etoks: Vec<str> = oci_df_split_ws(arg)
+            let saw_eq: bool = false
+            let ti: u64 = 0u64
+            while ti < etoks.len() {
+                let tok: str = etoks[ti]
+                let eq_pos: i64 = -1i64
+                let ki: u64 = 0u64
+                while ki < tok.len() {
+                    if tok.byte(ki) == 61u8 {
+                        eq_pos = ki.to_i64()
+                        break
+                    }
+                    ki = ki + 1u64
+                }
+                if eq_pos >= 0i64 {
+                    saw_eq = true
+                    let key: str = oci_slice(tok, 0u64, eq_pos.to_u64())
+                    if oci_df_is_dangerous_env(key) {
+                        return Result<Vec<OciInstruction>, str>.Err("oci: dangerous ENV/ARG variable denied")
+                    }
+                }
+                ti = ti + 1u64
+            }
+            if !saw_eq && etoks.len() > 0u64 && oci_df_is_dangerous_env(etoks[0]) {
+                return Result<Vec<OciInstruction>, str>.Err("oci: dangerous ENV/ARG variable denied")
+            }
+        } else if op == "ENTRYPOINT" || op == "CMD" {
+            if arg.len() < 2u64 || arg.byte(0u64) != 91u8 || arg.byte(arg.len() - 1u64) != 93u8 {
+                return Result<Vec<OciInstruction>, str>.Err("oci: ENTRYPOINT/CMD must use JSON exec array form")
+            }
+        }
+        if out.len() >= oci_df_max_instructions() {
+            return Result<Vec<OciInstruction>, str>.Err("oci: Dockerfile instruction cap exceeded")
+        }
+        out.push(OciInstruction { op: op, arg: arg })
+    }
+    if !saw_from { return Result<Vec<OciInstruction>, str>.Err("oci: Dockerfile missing FROM instruction") }
+    Result<Vec<OciInstruction>, str>.Ok(out)
+}

@@ -1,0 +1,128 @@
+// Ferro Sys Sandbox Linux (clean-room) — pure Linux namespace & seccomp allowlist plan compiler.
+// Note: emits a validated execution plan only; no kernel syscalls are invoked in this zero-cap package.
+namespace sys.sandbox;
+
+pub fn sbx_clone_newns() -> u64 { 0x00020000u64 }
+pub fn sbx_clone_newuts() -> u64 { 0x04000000u64 }
+pub fn sbx_clone_newipc() -> u64 { 0x08000000u64 }
+pub fn sbx_clone_newuser() -> u64 { 0x10000000u64 }
+pub fn sbx_clone_newpid() -> u64 { 0x20000000u64 }
+pub fn sbx_clone_newnet() -> u64 { 0x40000000u64 }
+pub fn sbx_clone_newcgroup() -> u64 { 0x02000000u64 }
+pub fn sbx_clone_newtime() -> u64 { 0x00000080u64 }
+
+pub fn sbx_linux_mandatory_clone_flags() -> u64 {
+    sbx_clone_newuser() | sbx_clone_newns() | sbx_clone_newnet()
+        | sbx_clone_newpid() | sbx_clone_newipc() | sbx_clone_newuts()
+}
+
+pub fn sbx_linux_optional_clone_flags() -> u64 {
+    sbx_clone_newcgroup() | sbx_clone_newtime()
+}
+
+pub struct SbxLinuxPlan {
+    pub clone_flags: u64,
+    pub optional_clone_flags: u64,
+    pub no_new_privs: bool,
+    pub pivot_root_ro: bool,
+    pub mount_private_rec: bool,
+    pub drop_all_caps: bool,
+    pub close_extra_fds: bool,
+    pub userns_setgroups_deny: bool,
+    pub null_stdin: bool,
+    pub rename_noreplace: bool,
+    pub seccomp_arch: str,
+    pub seccomp_default_action: str,
+    pub allowed_syscalls: Vec<str>,
+    pub rlimits: SbxRlimits,
+    pub mounts: Vec<SbxMount>,
+    pub env_keys: Vec<str>,
+    pub env_vals: Vec<str>,
+}
+
+// Minimal default-deny seccomp-bpf syscall allowlist for pure build workers.
+pub fn sbx_linux_allowed_syscalls() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("read")
+    out.push("write")
+    out.push("openat")
+    out.push("close")
+    out.push("fstat")
+    out.push("newfstatat")
+    out.push("lseek")
+    out.push("mmap")
+    out.push("mprotect")
+    out.push("munmap")
+    out.push("brk")
+    out.push("rt_sigaction")
+    out.push("rt_sigprocmask")
+    out.push("rt_sigreturn")
+    out.push("pread64")
+    out.push("pwrite64")
+    out.push("readv")
+    out.push("writev")
+    out.push("access")
+    out.push("pipe2")
+    out.push("dup2")
+    out.push("dup3")
+    out.push("fcntl")
+    out.push("flock")
+    out.push("fsync")
+    out.push("fdatasync")
+    out.push("ftruncate")
+    out.push("getdents64")
+    out.push("getcwd")
+    out.push("chdir")
+    out.push("fchdir")
+    out.push("renameat2")
+    out.push("mkdirat")
+    out.push("unlinkat")
+    out.push("readlinkat")
+    out.push("fchmodat")
+    out.push("umask")
+    out.push("clock_gettime")
+    out.push("getrlimit")
+    out.push("prlimit64")
+    out.push("getuid")
+    out.push("geteuid")
+    out.push("getgid")
+    out.push("getegid")
+    out.push("getpid")
+    out.push("getppid")
+    out.push("gettid")
+    out.push("futex")
+    out.push("set_tid_address")
+    out.push("set_robust_list")
+    out.push("getrandom")
+    out.push("clone")
+    out.push("execve")
+    out.push("wait4")
+    out.push("exit")
+    out.push("exit_group")
+    out.push("sigaltstack")
+    out.push("arch_prctl")
+    out
+}
+
+pub fn sbx_compile_linux_plan(policy: SbxPolicy) -> Result<SbxLinuxPlan, str> {
+    let _ok: bool = match sbx_validate_policy(policy) { .Ok(v) => v, .Err(e) => return Result<SbxLinuxPlan, str>.Err(e) }
+    Result<SbxLinuxPlan, str>.Ok(SbxLinuxPlan {
+        clone_flags: sbx_linux_mandatory_clone_flags(),
+        optional_clone_flags: sbx_linux_optional_clone_flags(),
+        no_new_privs: true,
+        pivot_root_ro: true,
+        mount_private_rec: true,
+        drop_all_caps: true,
+        close_extra_fds: true,
+        userns_setgroups_deny: true,
+        null_stdin: policy.null_stdin,
+        rename_noreplace: policy.no_replace_rename,
+        seccomp_arch: "AUDIT_ARCH_X86_64|AUDIT_ARCH_AARCH64",
+        seccomp_default_action: "SECCOMP_RET_KILL_PROCESS",
+        allowed_syscalls: sbx_linux_allowed_syscalls(),
+        rlimits: policy.rlimits,
+        mounts: policy.mounts,
+        env_keys: policy.env_keys,
+        env_vals: policy.env_vals,
+    })
+}

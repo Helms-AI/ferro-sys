@@ -1,0 +1,273 @@
+// Ferro Sys Sandbox (clean-room) — pure fail-closed build isolation policy & plan compiler.
+// Note: syntactic path/mount checks MUST be paired with kernel openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
+// or O_NOFOLLOW enforcement inside the runtime launcher. No kernel syscalls execute in this pure package.
+namespace sys.sandbox;
+
+pub fn sbx_max_path_bytes() -> u64 { 1024u64 }
+pub fn sbx_max_env_vars() -> u64 { 64u64 }
+pub fn sbx_max_mounts() -> u64 { 32u64 }
+
+pub enum SbxOsKind {
+    Linux,
+    MacOs,
+    Other,
+}
+
+pub enum SbxBackend {
+    LinuxNamespacesSeccomp,
+    MacOsSeatbeltSbpl,
+}
+
+pub fn sbx_backend_name(b: SbxBackend) -> str {
+    match b {
+        .LinuxNamespacesSeccomp => "linux_namespaces_seccomp",
+        .MacOsSeatbeltSbpl => "macos_seatbelt_sbpl",
+    }
+}
+
+pub struct SbxRlimits {
+    pub cpu_secs: u64,
+    pub mem_bytes: u64,
+    pub max_procs: u64,
+    pub max_fsize_bytes: u64,
+    pub core_bytes: u64,
+    pub max_nofile: u64,
+    pub wall_secs: u64,
+}
+
+pub struct SbxMount {
+    pub host_path: str,
+    pub guest_path: str,
+    pub read_only: bool,
+}
+
+pub struct SbxPolicy {
+    pub allow_network: bool,
+    pub null_stdin: bool,
+    pub no_replace_rename: bool,
+    pub env_keys: Vec<str>,
+    pub env_vals: Vec<str>,
+    pub mounts: Vec<SbxMount>,
+    pub rlimits: SbxRlimits,
+}
+
+priv fn sbx_starts_with(s: str, pref: str) -> bool {
+    if s.len() < pref.len() { return false }
+    let i: u64 = 0u64
+    while i < pref.len() {
+        if s.byte(i) != pref.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sbx_slice(s: str, a: u64, b: u64) -> str {
+    let out: str = ""
+    let i: u64 = a
+    while i < b {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sbx_ascii_upper(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sbx_has_ctl_or_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < 0x20u8 || c == 0x7fu8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn sbx_path_under_prefix(path: str, pref: str) -> bool {
+    if path == pref { return true }
+    path.len() > pref.len() && sbx_starts_with(path, pref) && path.byte(pref.len()) == 47u8
+}
+
+// Strict uppercase env key allowlist (fail-closed against LD_*, DYLD_*, interpreter/compiler hijack vars).
+pub fn sbx_is_allowed_env_key(key: str) -> bool {
+    key == "PATH"
+        || key == "LANG"
+        || key == "LC_ALL"
+        || key == "TZ"
+        || key == "TERM"
+        || key == "FERRO_HOME"
+        || key == "FERRO_CACHE_DIR"
+        || key == "NO_COLOR"
+        || key == "SOURCE_DATE_EPOCH"
+}
+
+pub fn sbx_is_dangerous_env_key(key: str) -> bool {
+    !sbx_is_allowed_env_key(sbx_ascii_upper(key))
+}
+
+priv fn sbx_validate_path_env(val: str) -> Result<bool, str> {
+    if val.len() == 0u64 { return Result<bool, str>.Err("sandbox: empty PATH forbidden") }
+    let p: u64 = 0u64
+    let start: u64 = 0u64
+    while p <= val.len() {
+        if p == val.len() || val.byte(p) == 58u8 {
+            let seg: str = sbx_slice(val, start, p)
+            let ok: bool = seg == "/usr/bin" || seg == "/bin" || seg == "/usr/local/bin" || seg == "/opt/ferro/bin"
+            if !ok {
+                return Result<bool, str>.Err("sandbox: PATH segment not in canonical system allowlist")
+            }
+            start = p + 1u64
+        }
+        p = p + 1u64
+    }
+    Result<bool, str>.Ok(true)
+}
+
+pub fn sbx_validate_env(keys: Vec<str>, vals: Vec<str>) -> Result<bool, str> {
+    if keys.len() != vals.len() || keys.len() > sbx_max_env_vars() {
+        return Result<bool, str>.Err("sandbox: env count mismatch or exceeds limit")
+    }
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: str = keys[i]
+        let v: str = vals[i]
+        if k.len() == 0u64 || k.len() > 128u64 { return Result<bool, str>.Err("sandbox: invalid env key length") }
+        let c0: u8 = k.byte(0u64)
+        if !((c0 >= 65u8 && c0 <= 90u8) || c0 == 95u8) {
+            return Result<bool, str>.Err("sandbox: env key must start with uppercase ASCII letter or '_'")
+        }
+        let ki: u64 = 1u64
+        while ki < k.len() {
+            let c: u8 = k.byte(ki)
+            let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+            if !ok { return Result<bool, str>.Err("sandbox: env key must contain only [A-Z0-9_]") }
+            ki = ki + 1u64
+        }
+        if !sbx_is_allowed_env_key(k) {
+            return Result<bool, str>.Err("sandbox: env variable not in strict allowlist")
+        }
+        if v.len() > 4096u64 || sbx_has_ctl_or_nul(v) {
+            return Result<bool, str>.Err("sandbox: invalid control byte or length in env value")
+        }
+        if k == "PATH" {
+            let _pok: bool = match sbx_validate_path_env(v) {
+                .Ok(b) => b,
+                .Err(e) => return Result<bool, str>.Err(e),
+            }
+        }
+        let uk: str = sbx_ascii_upper(k)
+        let j: u64 = i + 1u64
+        while j < keys.len() {
+            if sbx_ascii_upper(keys[j]) == uk {
+                return Result<bool, str>.Err("sandbox: duplicate env key")
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    Result<bool, str>.Ok(true)
+}
+
+pub fn sbx_validate_canonical_abs_path(path: str) -> Result<bool, str> {
+    let n: u64 = path.len()
+    if n == 0u64 || n > sbx_max_path_bytes() || path.byte(0u64) != 47u8 {
+        return Result<bool, str>.Err("sandbox: path must be absolute and bounded")
+    }
+    if n == 1u64 {
+        return Result<bool, str>.Err("sandbox: root directory '/' mount denied")
+    }
+    if sbx_has_ctl_or_nul(path) || path.contains("\\") {
+        return Result<bool, str>.Err("sandbox: forbidden char in path")
+    }
+    if path.byte(n - 1u64) == 47u8 {
+        return Result<bool, str>.Err("sandbox: trailing slash not canonical")
+    }
+    let i: u64 = 1u64
+    let seg_start: u64 = 1u64
+    while i <= n {
+        if i == n || path.byte(i) == 47u8 {
+            let slen: u64 = i - seg_start
+            if slen == 0u64 { return Result<bool, str>.Err("sandbox: empty path segment") }
+            if slen == 1u64 && path.byte(seg_start) == 46u8 { return Result<bool, str>.Err("sandbox: '.' segment denied") }
+            if slen == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8 {
+                return Result<bool, str>.Err("sandbox: '..' traversal denied")
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    Result<bool, str>.Ok(true)
+}
+
+// Explicit canonical host mount allowlist (replaces bypassable denylist).
+// Runtime mounter MUST additionally enforce symlink-safe openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) / O_NOFOLLOW.
+pub fn sbx_is_allowed_host_path(path: str) -> bool {
+    sbx_path_under_prefix(path, "/work")
+        || sbx_path_under_prefix(path, "/workspace")
+        || sbx_path_under_prefix(path, "/tmp/ferro-sandbox")
+        || sbx_path_under_prefix(path, "/var/tmp/ferro-sandbox")
+        || sbx_path_under_prefix(path, "/opt/ferro")
+        || sbx_path_under_prefix(path, "/usr/lib")
+        || sbx_path_under_prefix(path, "/usr/include")
+}
+
+pub fn sbx_validate_mount(m: SbxMount) -> Result<bool, str> {
+    let _h: bool = match sbx_validate_canonical_abs_path(m.host_path) { .Ok(v) => v, .Err(e) => return Result<bool, str>.Err(e) }
+    let _g: bool = match sbx_validate_canonical_abs_path(m.guest_path) { .Ok(v) => v, .Err(e) => return Result<bool, str>.Err(e) }
+    if !sbx_is_allowed_host_path(m.host_path) {
+        return Result<bool, str>.Err("sandbox: host path not in explicit mount allowlist")
+    }
+    Result<bool, str>.Ok(true)
+}
+
+pub fn sbx_validate_policy(p: SbxPolicy) -> Result<bool, str> {
+    if p.allow_network { return Result<bool, str>.Err("sandbox: network access denied by fail-closed policy") }
+    if !p.null_stdin { return Result<bool, str>.Err("sandbox: /dev/null stdin mandatory") }
+    if !p.no_replace_rename { return Result<bool, str>.Err("sandbox: no-replace atomic rename mandatory") }
+    if p.rlimits.cpu_secs == 0u64 || p.rlimits.cpu_secs > 3600u64 { return Result<bool, str>.Err("sandbox: invalid cpu rlimit") }
+    if p.rlimits.mem_bytes == 0u64 || p.rlimits.mem_bytes > 17179869184u64 { return Result<bool, str>.Err("sandbox: invalid mem rlimit") }
+    if p.rlimits.max_procs == 0u64 || p.rlimits.max_procs > 4096u64 { return Result<bool, str>.Err("sandbox: invalid nproc rlimit") }
+    if p.rlimits.max_fsize_bytes == 0u64 || p.rlimits.max_fsize_bytes > 4294967296u64 { return Result<bool, str>.Err("sandbox: invalid fsize rlimit") }
+    if p.rlimits.core_bytes != 0u64 { return Result<bool, str>.Err("sandbox: core dumps must be disabled (core_bytes == 0)") }
+    if p.rlimits.max_nofile < 16u64 || p.rlimits.max_nofile > 4096u64 { return Result<bool, str>.Err("sandbox: invalid nofile rlimit") }
+    if p.rlimits.wall_secs == 0u64 || p.rlimits.wall_secs > 3600u64 { return Result<bool, str>.Err("sandbox: invalid wall_secs rlimit") }
+    let _e: bool = match sbx_validate_env(p.env_keys, p.env_vals) { .Ok(v) => v, .Err(e) => return Result<bool, str>.Err(e) }
+    if p.mounts.len() > sbx_max_mounts() { return Result<bool, str>.Err("sandbox: too many mounts") }
+    let i: u64 = 0u64
+    while i < p.mounts.len() {
+        let mi: SbxMount = p.mounts[i]
+        let _m: bool = match sbx_validate_mount(mi) { .Ok(v) => v, .Err(e) => return Result<bool, str>.Err(e) }
+        let j: u64 = i + 1u64
+        while j < p.mounts.len() {
+            let mj: SbxMount = p.mounts[j]
+            if sbx_path_under_prefix(mi.guest_path, mj.guest_path) || sbx_path_under_prefix(mj.guest_path, mi.guest_path) {
+                return Result<bool, str>.Err("sandbox: duplicate or overlapping guest mount path denied")
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    Result<bool, str>.Ok(true)
+}
+
+// Fail-closed backend selection: NEVER falls back to unsandboxed host execution.
+// Runtime callers must pass the result of an active kernel isolation probe.
+pub fn sbx_select_backend(os: SbxOsKind, isolation_available: bool) -> Result<SbxBackend, str> {
+    if !isolation_available {
+        return Result<SbxBackend, str>.Err("sandbox: IsolationUnavailable (refusing unsandboxed host execution)")
+    }
+    match os {
+        .Linux => Result<SbxBackend, str>.Ok(SbxBackend.LinuxNamespacesSeccomp),
+        .MacOs => Result<SbxBackend, str>.Ok(SbxBackend.MacOsSeatbeltSbpl),
+        .Other => Result<SbxBackend, str>.Err("sandbox: IsolationUnavailable on unsupported OS"),
+    }
+}

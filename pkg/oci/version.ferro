@@ -1,10 +1,10 @@
 // Ferro Sys — Canonical Version & Contract IDs (`sys.oci`).
 namespace sys.oci;
 
-pub fn sys_oci_version() -> str { "0.2.0" }
+pub fn sys_oci_version() -> str { "0.3.0" }
 pub fn sys_oci_contract_id() -> str { "@ferro/sys-oci@1" }
 
 test "oci_version_and_contract_id" {
-    assert sys_oci_version() == "0.2.0"
+    assert sys_oci_version() == "0.3.0"
     assert sys_oci_contract_id() == "@ferro/sys-oci@1"
 }

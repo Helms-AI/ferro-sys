@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "profile": "lib",
+  "name": "Ferro Sys",
+  "slug": "ferro-sys",
+  "version_files": ["pkg/oci/package.ferro", "pkg/oci/version.ferro", "pkg/sandbox/package.ferro", "pkg/sandbox/version.ferro"],
+  "pure_ferro": ["pkg"],
+  "tests": [
+    ["ferro", "check", "."],
+    ["ferro", "test", "."]
+  ]
+}
